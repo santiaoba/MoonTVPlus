@@ -1,0 +1,287 @@
+name: Fork Auto Sync & Deploy
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: '即使上游无新提交也强制执行部署与构建'
+        required: false
+        default: true
+        type: boolean
+      deploy_cloudflare:
+        description: '同步后自动触发 Cloudflare 部署'
+        required: false
+        default: true
+        type: boolean
+      build_docker:
+        description: '同步后自动构建并推送 Docker 镜像到自己的 GHCR'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: fork-auto-sync-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+  packages: write
+
+jobs:
+  sync:
+    name: Sync upstream main
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.sync.outputs.updated }}
+      should_deploy: ${{ steps.sync.outputs.should_deploy }}
+      synced_sha: ${{ steps.sync.outputs.synced_sha }}
+
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Sync from upstream
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/mtvpls/MoonTVPlus.git
+          git fetch upstream main
+
+          BEFORE_SHA="$(git rev-parse HEAD)"
+          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "Already up to date with upstream/main ($UPSTREAM_SHA)."
+            UPDATED="false"
+            SYNCED_SHA="$BEFORE_SHA"
+          else
+            echo "New upstream commits detected ($UPSTREAM_SHA). Merging into main..."
+            git merge upstream/main --no-edit
+            if ! git push origin main; then
+              echo "::error::推送上游更新失败。如果上游本次修改了 .github/workflows/ 下的文件，默认 GITHUB_TOKEN 无 workflow 写权限；请在 GitHub 网页端手动点击 Sync fork，或在仓库 Secrets 中配置具备 repo+workflow 权限的 SYNC_PAT。"
+              exit 1
+            fi
+            UPDATED="true"
+            SYNCED_SHA="$(git rev-parse HEAD)"
+          fi
+
+          SHOULD_DEPLOY="false"
+          if [ "$UPDATED" = "true" ]; then
+            SHOULD_DEPLOY="true"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_deploy }}" = "true" ]; then
+            SHOULD_DEPLOY="true"
+          fi
+
+          echo "updated=$UPDATED" >> "$GITHUB_OUTPUT"
+          echo "should_deploy=$SHOULD_DEPLOY" >> "$GITHUB_OUTPUT"
+          echo "synced_sha=$SYNCED_SHA" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Upstream Sync Result"
+            echo "- Upstream SHA: \`$UPSTREAM_SHA\`"
+            echo "- Fork SHA: \`$SYNCED_SHA\`"
+            echo "- Updated: \`$UPDATED\`"
+            echo "- Trigger deploy: \`$SHOULD_DEPLOY\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  trigger-cloudflare:
+    name: Trigger Cloudflare Deploy
+    needs: sync
+    if: needs.sync.outputs.should_deploy == 'true' && (github.event_name != 'workflow_dispatch' || inputs.deploy_cloudflare == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      - name: Dispatch cloudflare-deploy.yml
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'cloudflare-deploy.yml',
+              ref: 'main',
+            });
+            core.info('Successfully dispatched cloudflare-deploy.yml on ref main.');
+
+      - name: Write summary
+        run: |
+          {
+            echo "## Cloudflare Deploy Triggered"
+            echo "- Workflow: \`cloudflare-deploy.yml\`"
+            echo "- Ref: \`main\` (\`${{ needs.sync.outputs.synced_sha }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-docker:
+    name: Build Docker (${{ matrix.platform }})
+    needs: sync
+    if: needs.sync.outputs.should_deploy == 'true' && (github.event_name != 'workflow_dispatch' || inputs.build_docker == true)
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            os: ubuntu-latest
+          - platform: linux/arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Prepare platform and image metadata
+        run: |
+          echo "PLATFORM_NAME=$(echo '${{ matrix.platform }}' | sed 's|/|-|g')" >> "$GITHUB_ENV"
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "OWNER=$OWNER" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=ghcr.io/${OWNER}/moontvplus" >> "$GITHUB_ENV"
+
+      - name: Checkout synced commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+
+      - name: Read version
+        id: version
+        run: echo "version=v$(tr -d '[:space:]' < VERSION.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=latest
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ env.PLATFORM_NAME }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_NAME }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ env.PLATFORM_NAME }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-docker:
+    name: Publish Multi-Arch Docker Manifest
+    needs:
+      - sync
+      - build-docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Prepare image name
+        run: |
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "OWNER=$OWNER" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=ghcr.io/${OWNER}/moontvplus" >> "$GITHUB_ENV"
+
+      - name: Checkout synced commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+
+      - name: Read version
+        id: version
+        run: echo "version=v$(tr -d '[:space:]' < VERSION.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            -t "${IMAGE_NAME}:${{ steps.version.outputs.version }}" \
+            -t "${IMAGE_NAME}:latest" \
+            $(printf "${IMAGE_NAME}@sha256:%s " *)
+
+      - name: Write summary
+        run: |
+          {
+            echo "## Docker Image Published"
+            echo "- \`${{ env.IMAGE_NAME }}:latest\`"
+            echo "- \`${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup-docker:
+    name: Cleanup Untagged GHCR Images
+    needs: merge-docker
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      packages: write
+
+    steps:
+      - name: Set owner
+        run: |
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Delete untagged image versions
+        uses: dataaxiom/ghcr-cleanup-action@v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          owner: ${{ env.OWNER }}
+          package: moontvplus
+          delete-untagged: true
+          validate: true
